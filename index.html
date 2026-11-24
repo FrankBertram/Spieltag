@@ -195,6 +195,7 @@
                     <button id="saveSerie1Btn" onclick="saveSerieToFirestore(1)" style="background:#388e3c;color:white;padding:6px 10px;border:none;border-radius:4px;cursor:pointer;font-size:13px;width:auto;margin:0;">Serie 1 → T0</button>
                     <button id="saveSerie2Btn" onclick="saveSerieToFirestore(2)" style="background:#388e3c;color:white;padding:6px 10px;border:none;border-radius:4px;cursor:pointer;font-size:13px;width:auto;margin:0;">Serie 2 → T0</button>
                     <button id="abreizgeldBtn" onclick="showAbreizgeld()" style="background:#6d4c41;color:white;padding:6px 10px;border:none;border-radius:4px;cursor:pointer;font-size:13px;width:auto;margin:0;">Abreizgeld</button>
+                    <button id="freigabeBtn" onclick="showFreigabe()" title="Spieltag für die Skatliste-Tablets freigeben (Spielleiter)" style="background:#f57c00;color:white;padding:6px 10px;border:none;border-radius:4px;cursor:pointer;font-size:13px;width:auto;margin:0;">🔑 Freigabe</button>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                     <select id="spieltagSelect" style="font-size:13px;padding:5px;border:1px solid #ccc;border-radius:4px;width:auto;margin:0;">
@@ -1650,7 +1651,7 @@ function updateRanking() {
         };
     </script>
     <div class="footer">
-    © 2026 by Frank Bertram (V1.9)
+    © 2026 by Frank Bertram (V1.10)
     </div>
 
     <div id="gesamtlisteModal" style="display:none;position:fixed;inset:0;background:white;z-index:2000;overflow:auto;padding:20px;box-sizing:border-box;">
@@ -1918,6 +1919,113 @@ function updateRanking() {
                 console.error('Login-Fehler:', err);
                 alert('Login fehlgeschlagen: ' + (err && err.message ? err.message : err));
             });
+        };
+
+        // ===== Spieltag-Freigabe für die Skatliste (Spielleiter) =====
+        // freigabe/{datum} { datum, offen, geaendertAm, uid } – öffentlich lesbar (Skatliste prüft "offen")
+        // freigabe_code/{datum} { code } – nur Spielleiter lesbar
+        // freigabe/{datum}/geraete/{uid} – Tablets, die sich mit dem Code angemeldet haben
+        // Die Firestore-Regeln erlauben Schreiben in spieltage/spieltage_live nur
+        // Spielleitern oder freigegebenen Tablets bei offener Freigabe.
+        function neuerFreigabeCode() {
+            const a = new Uint32Array(1);
+            crypto.getRandomValues(a);
+            return String(a[0] % 1000000).padStart(6, '0');
+        }
+
+        window.showFreigabe = async function() {
+            const dateEl = document.getElementById('importDate');
+            const datum = (dateEl && dateEl.value) || new Date().toISOString().slice(0, 10);
+            const [y, m, d] = datum.split('-');
+            let box = document.getElementById('freigabeModal');
+            if (!box) {
+                box = document.createElement('div');
+                box.id = 'freigabeModal';
+                box.style.cssText = 'display:none;position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:2500;align-items:center;justify-content:center;font-family:Arial,sans-serif;';
+                box.innerHTML = `
+<div style="background:white;padding:20px;border-radius:8px;max-width:460px;width:94%;box-shadow:0 4px 20px rgba(0,0,0,0.3);">
+  <h3 class="fg-titel" style="margin:0 0 12px 0;"></h3>
+  <div class="fg-inhalt" style="font-size:14px;">Lade …</div>
+  <div class="fg-knoepfe" style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:14px;"></div>
+</div>`;
+                box.addEventListener('click', e => { if (e.target === box) box.style.display = 'none'; });
+                document.body.appendChild(box);
+            }
+            box.querySelector('.fg-titel').textContent = `Spieltag-Freigabe – ${d}.${m}.${y}`;
+            const inhalt = box.querySelector('.fg-inhalt');
+            const knoepfe = box.querySelector('.fg-knoepfe');
+            const knopf = (text, farbe, fn) => {
+                const b = document.createElement('button');
+                b.textContent = text;
+                b.style.cssText = `background:${farbe};color:white;padding:8px 16px;border:none;border-radius:4px;cursor:pointer;font-size:14px;width:auto;margin:0;`;
+                b.onclick = fn;
+                return b;
+            };
+            const schliessen = knopf('Schließen', '#9e9e9e', () => { box.style.display = 'none'; });
+            inhalt.innerHTML = 'Lade …';
+            knoepfe.replaceChildren(schliessen);
+            box.style.display = 'flex';
+
+            const u = auth.currentUser;
+            if (!u) {
+                inhalt.innerHTML = 'Bitte zuerst mit Google <b>anmelden</b>. Freigeben dürfen nur Spielleiter.';
+                return;
+            }
+
+            const fgRef = doc(db, 'freigabe', datum);
+            const codeRef = doc(db, 'freigabe_code', datum);
+            let fg, codeSnap, geraete;
+            try {
+                [fg, codeSnap, geraete] = await Promise.all([
+                    getDoc(fgRef), getDoc(codeRef), getDocs(collection(db, 'freigabe', datum, 'geraete'))
+                ]);
+            } catch (err) {
+                const verweigert = err && (err.code === 'permission-denied' || /permission/i.test(err.message || ''));
+                inhalt.innerHTML = verweigert
+                    ? `Dieses Konto ist <b>kein Spielleiter</b> (oder die neuen Firestore-Regeln sind noch nicht veröffentlicht).<br><br>Der Admin muss in Firestore das Dokument <code>spielleiter/${u.uid}</code> anlegen (Feld <code>name</code>).`
+                    : 'Fehler beim Laden: ' + (err && err.message ? err.message : err);
+                return;
+            }
+            const offen = fg.exists() && fg.data().offen === true;
+            const code = codeSnap.exists() ? codeSnap.data().code : null;
+            const anzahl = geraete.size;
+
+            const setzeFreigabe = async (istOffen, mitNeuemCode) => {
+                knoepfe.querySelectorAll('button').forEach(b => b.disabled = true);
+                try {
+                    if (mitNeuemCode || !code) {
+                        await setDoc(codeRef, { code: neuerFreigabeCode() });
+                    }
+                    await setDoc(fgRef, { datum, offen: istOffen, geaendertAm: serverTimestamp(), uid: u.uid });
+                } catch (err) {
+                    alert('Speichern fehlgeschlagen: ' + (err && err.message ? err.message : err));
+                }
+                showFreigabe();
+            };
+
+            const status = offen
+                ? '<span style="color:#2e7d32;font-weight:bold;">offen</span> – Tablets können mit dem Code speichern.'
+                : (fg.exists() ? '<span style="color:#d32f2f;font-weight:bold;">geschlossen</span> – keine Speicherungen von Tablets.'
+                               : '<span style="color:#888;font-weight:bold;">noch nicht freigegeben</span>');
+            inhalt.innerHTML = `
+<p style="margin:0 0 10px;">Status: ${status}</p>
+${code ? `<div style="text-align:center;margin:12px 0;">
+  <div style="font-size:12px;color:#666;">Code für die Skatliste</div>
+  <div class="fg-code" style="font-size:44px;font-weight:bold;letter-spacing:8px;font-family:Consolas,monospace;${offen ? '' : 'color:#aaa;'}">${code}</div>
+</div>` : ''}
+<p style="margin:0;font-size:13px;color:#555;">Angemeldete Tablets: <b>${anzahl}</b></p>
+<p style="margin:8px 0 0;font-size:12px;color:#888;">Die Tablets geben den Code einmal pro Abend in der Skatliste ein („🔑 Spieltag-Code“ bzw. beim ersten Speichern). Ein neuer Code gilt nur für Tablets, die sich danach anmelden.</p>`;
+
+            const liste = [];
+            if (!offen) liste.push(knopf(fg.exists() ? 'Wieder öffnen' : 'Freigeben', '#2e7d32', () => setzeFreigabe(true, false)));
+            if (offen) liste.push(knopf('Freigabe schließen', '#d32f2f', () => {
+                if (confirm('Freigabe schließen? Danach können die Tablets nicht mehr speichern.')) setzeFreigabe(false, false);
+            }));
+            if (code) liste.push(knopf('Neuer Code', '#1976d2', () => {
+                if (confirm('Neuen Code erzeugen? Bereits angemeldete Tablets bleiben freigegeben.')) setzeFreigabe(offen, true);
+            }));
+            liste.push(schliessen);
+            knoepfe.replaceChildren(...liste);
         };
 
         function openOverlay(id) {
